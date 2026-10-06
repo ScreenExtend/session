@@ -174,6 +174,9 @@
 
     const SE_LOUDSPEAKER = 'se:loudspeaker';
     const SE_EARPIECE = 'se:earpiece';
+    // Offered to the host in place of a list when nothing routable enumerates without a
+    // permission. Not a device: choosing it asks this page to reveal the real ones.
+    const SE_CHOOSE = 'se:choose';
 
     const speakers = {
         inited: false,
@@ -181,6 +184,8 @@
         hasElemSink: false,
         hasCtxSink: false,
         hasSelectOut: false,
+        hasSinkApi: false,
+        insecure: false,
         hasDeviceChange: false,
         hasAudioSession: false,
         isIOS: false,
@@ -201,10 +206,7 @@
         msd: null,
         sinkEl: null,
         micHold: null,
-        micPrime: null,
         micGranted: false,
-        primedStream: null,
-        wantPrime: null,
         // A sink to route once there is a graph to route it through, as
         // `{ id, fromPicker }`. Two things write it: `pickOutput`, whose choice the user made
         // in the browser's own chooser, and `setSpeaker` when the host commands a sink before
@@ -214,7 +216,7 @@
         sessionId: '',
         deviceToken: '',
         labelsUnavailable: false,
-        sawOutputs: false,
+        refusedSink: null,
     };
 
     function detectIOS() {
@@ -265,203 +267,311 @@
             speakers.hasEarpiece = detectHasEarpiece();
             speakers.canSink = speakers.hasEnumerate && (speakers.hasElemSink || speakers.hasCtxSink);
             speakers.canCategory = speakers.hasEarpiece;
-            speakers.supported = speakers.canSink || speakers.canCategory;
+            // `setSinkId`, `selectAudioOutput` and `navigator.mediaDevices` are all
+            // secure-context only, so on plain HTTP they are simply absent: that is the
+            // connection, not the browser, and the page offers HTTPS for it at load.
+            speakers.insecure = window.isSecureContext === false;
+            speakers.hasSinkApi = speakers.hasElemSink || speakers.hasCtxSink || speakers.hasSelectOut;
+            // `false` is what makes the host's sheet say "this device's browser can't switch
+            // speakers", so it is sent only when that is true: no sink API of any kind, no
+            // earpiece category, and not because the page is on HTTP. Whether a list could be
+            // read *yet* (no grant, card skipped, permission denied) is not this question; that
+            // device gets the "Choose a speaker on this device…" entry instead.
+            speakers.supported = speakers.hasSinkApi || speakers.canCategory || speakers.insecure;
         } catch (_) { note(); }
         if (speakers.hasAudioSession) {
             try { navigator.audioSession.type = 'playback'; } catch (_) { note(); }
         }
     }
 
-    function micWanted() {
-        if (speakers.wantPrime !== null) return speakers.wantPrime;
-        return speakers.canSink || (speakers.hasEarpiece && !speakers.hasAudioSession);
+    // ── Which speakers this device has, settled before the offer goes out ────────────────
+    //
+    // The owner's specification (findings/overhaul-new/OWNER-SPEC-audio-discovery.md): on
+    // Connect, run every output-discovery API in a fixed order, give each a definite result —
+    // `ok`, `unsupported`, `denied`, `empty`, `error`, `timeout` — under its own bounded
+    // timeout, and only when none of them produced a routable output raise the microphone card;
+    // on Continue, `getUserMedia({audio: true})` once, enumerate again, stop the stream. If that
+    // also fails the host is told about exactly one output, the default, `labelled: false`.
+    // The whole sequence finishes before the offer is sent, and every result goes to the host in
+    // `/audio-outputs` as `discovery` (docs/TELEMETRY.md).
+    //
+    // What the engines do, measured here (docs/overhaul-new/G06.md, 2026-10-05 addendum): Chrome
+    // and Edge 154 with no grant list one `audiooutput` with an empty id and label, which cannot
+    // be routed to, so their first join without a microphone grant reaches the card;
+    // `permissions.query({name: 'speaker-selection'})` throws `TypeError` there.
+    const DISCOVERY_MS = { picker: 30000, permission: 2000, enumerate: 3000, microphone: 30000 };
+
+    function classify(e) {
+        const name = e && e.name ? e.name : '';
+        if (name === 'NotAllowedError' || name === 'SecurityError') return 'denied';
+        if (name === 'NotFoundError') return 'empty';
+        return 'error';
     }
 
-    function primeMicPermission() {
+    // A call that may throw synchronously as well as reject.
+    function attempt(fn) {
+        try { return Promise.resolve(fn()); } catch (e) { return Promise.reject(e); }
+    }
+
+    // Every discovery call goes through this. A timeout is a definite failure of that API.
+    function bounded(promise, ms, label) {
+        let timer = 0;
+        return Promise.race([
+            promise.then(function (v) { return { label: label, result: 'ok', value: v }; },
+                         function (e) { return { label: label, result: classify(e), error: e }; }),
+            new Promise(function (resolve) {
+                timer = setTimeout(function () { resolve({ label: label, result: 'timeout' }); }, ms);
+            }),
+        ]).then(function (r) {
+            if (timer) clearTimeout(timer);
+            return r;
+        });
+    }
+
+    // Counted once the result is final, so an expected answer (an unknown permission name's
+    // `TypeError`) is not mistaken for a failure nothing else would show.
+    function counted(r) {
+        if (r.result === 'error' || r.result === 'timeout') note();
+        return r;
+    }
+
+    // API 1, the browser's own chooser (Firefox 116+, Chromium behind a flag). It needs the
+    // Connect click's transient activation, so the submit handler calls this synchronously,
+    // before its first await, and only once: a second call after a rejection has no
+    // activation left. A dismissed chooser is `denied`.
+    let pickerRun = null;
+    function startPicker() {
         initSpeakers();
-        if (speakers.micPrime) return speakers.micPrime;
-        if (!speakers.supported || !micWanted()) {
-            speakers.micPrime = Promise.resolve(null);
-            return speakers.micPrime;
+        const md = navigator.mediaDevices;
+        if (!md || typeof md.selectAudioOutput !== 'function') {
+            pickerRun = Promise.resolve({ label: 'selectAudioOutput', result: 'unsupported' });
+        } else {
+            pickerRun = bounded(attempt(function () { return md.selectAudioOutput(); }), DISCOVERY_MS.picker, 'selectAudioOutput')
+                .then(function (r) {
+                    if (r.result === 'ok' && !(r.value && r.value.deviceId)) r.result = 'empty';
+                    if (r.result === 'ok') {
+                        // The preferred sink, applied the moment the graph exists.
+                        speakers.pendingSink = { id: r.value.deviceId, fromPicker: true };
+                    }
+                    return counted(r);
+                });
         }
-        let req;
-        try {
-            req = navigator.mediaDevices.getUserMedia({ audio: true });
-        } catch (e) {
-            req = Promise.reject(e);
-        }
-        speakers.micPrime = req.then(
-            (s) => { speakers.micGranted = true; speakers.primedStream = s; return s; },
-            () => { speakers.micGranted = false; return null; }
-        );
-        return speakers.micPrime;
+        return pickerRun;
     }
 
-    function releasePrimedStream() {
-        if (!speakers.primedStream) return;
-        try { speakers.primedStream.getTracks().forEach((t) => t.stop()); } catch (_) { note(); }
-        speakers.primedStream = null;
+    // APIs 2 and 3. An engine that does not know the name throws `TypeError`: `unsupported`.
+    function queryPermission(name) {
+        const label = 'permissions.' + name;
+        if (!navigator.permissions || typeof navigator.permissions.query !== 'function') {
+            return Promise.resolve({ label: label, result: 'unsupported' });
+        }
+        return bounded(attempt(function () { return navigator.permissions.query({ name: name }); }), DISCOVERY_MS.permission, label)
+            .then(function (r) {
+                if (r.result === 'error' && r.error && r.error.name === 'TypeError') r.result = 'unsupported';
+                if (r.result === 'ok') r.state = (r.value && typeof r.value.state === 'string') ? r.value.state : 'unknown';
+                return counted(r);
+            });
     }
+    function querySpeakerPermission() { return queryPermission('speaker-selection'); }
+    function queryMicrophonePermission() { return queryPermission('microphone'); }
 
-
-    // The microphone is asked for only when enumerating the outputs produced *nothing*.
-    //
-    // It used to be asked whenever the ids came back unlabelled, which is most laptops and
-    // most phones — a permission prompt, on a device that needed no help, to put nicer text
-    // beside ids that already work: `setSinkId` takes the bare id, so an unlabelled list
-    // routes exactly as well as a labelled one. The host is told the names are generic
-    // (`labelled: false` on `/audio-outputs`, `degraded` bit 9) and shows them as "Output 1",
-    // which is the honest version of what a grant would have bought.
-    //
-    // So: outputs found — labelled, bare, or even withheld behind empty ids — no card. An
-    // enumeration that threw, timed out or reported no audio output at all is the one case the
-    // card is raised for. Chromium before the grant is in the first group: it lists every
-    // output with an empty id, the default output plays regardless, and a prompt there buys
-    // only the choice of a non-default device, which is not worth interrupting the join for. `selectAudioOutput()` engines are
-    // never asked either way; they have a permission-free picker.
-    //
-    // `known` is the enumeration the caller has already paid for, so the join costs one
-    // `enumerateDevices()` rather than two.
-    async function needsMicPermission(known) {
-        initSpeakers();
-        speakers.wantPrime = false;
-        const wantsEarpieceHold = speakers.hasEarpiece && !speakers.hasAudioSession;
-        if (!speakers.canSink && !wantsEarpieceHold) return false;
-        if (speakers.hasSelectOut) return false;
-        try {
-            const p = await navigator.permissions.query({ name: 'microphone' });
-            speakers.micGranted = !!(p && p.state === 'granted');
-        } catch (_) { note(); }
-        if (speakers.canSink) {
-            // Order: whatever enumerates without any grant (Firefox hands out routable ids
-            // with no prompt at all; any engine with the grant hands out the full list). Only a
-            // list with nothing routable in it — Chromium before the grant reports every
-            // output with an empty id, which `listOutputs` drops — falls through to the card.
-            let devs = known || await listOutputs();
-            if (!devs.length && speakers.micGranted) devs = await listOutputs();
-            if (devs.length || speakers.sawOutputs) {
-                if (devs.some((d) => d.label)) speakers._lastEnum = devs;
-                return false;
+    // API 4. Entries with an empty `deviceId` are Chromium's pre-grant placeholders and cannot
+    // be routed to; `default` and `communications` are real ids and are kept.
+    function enumerateOutputs(label) {
+        const md = navigator.mediaDevices;
+        const l = label || 'enumerateDevices';
+        if (!md || typeof md.enumerateDevices !== 'function') {
+            return Promise.resolve({ label: l, result: 'unsupported' });
+        }
+        return bounded(attempt(function () { return md.enumerateDevices(); }), DISCOVERY_MS.enumerate, l).then(function (r) {
+            if (r.result !== 'ok') return counted(r);
+            const outs = [];
+            const list = r.value || [];
+            for (let i = 0; i < list.length; i++) {
+                const d = list[i];
+                if (d && d.kind === 'audiooutput' && d.deviceId) outs.push({ id: d.deviceId, label: d.label || '' });
             }
-        }
-        speakers.wantPrime = true;
-        return !speakers.micGranted;
+            r.value = outs;
+            if (!outs.length) r.result = 'empty';
+            return r;
+        });
     }
 
-    // Enumeration is for the host's device panel, never for playback. It runs *before* the
-    // join because the only thing on this page that can raise a permission prompt is here, and
-    // a prompt over a live second screen is an interruption — so if one is needed at all it is
-    // needed now, once, with the join waiting on the answer.
-    //
-    // On almost every device it needs nothing: see `needsMicPermission()`. A decline costs
-    // device *labels* in the host's picker and nothing else — the sink change itself works on
-    // bare ids — and is reported as `degraded` bit 9 for the rest of the session. It is never
-    // re-offered.
+    // The last resort, only from the page's own card: one microphone request, one more
+    // enumeration while it is held, then every track stopped.
+    function primeWithMicrophone() {
+        const md = navigator.mediaDevices;
+        if (!md || typeof md.getUserMedia !== 'function') {
+            return Promise.resolve({ gum: { label: 'getUserMedia', result: 'unsupported' }, retry: null });
+        }
+        const asked = attempt(function () { return md.getUserMedia({ audio: true }); });
+        return bounded(asked, DISCOVERY_MS.microphone, 'getUserMedia').then(function (r) {
+            if (r.result !== 'ok') {
+                // A prompt answered after its deadline must not leave the microphone open.
+                if (r.result === 'timeout') {
+                    asked.then(function (s) { try { s.getTracks().forEach(function (t) { t.stop(); }); } catch (_) { note(); } }, function () {});
+                }
+                return { gum: counted(r), retry: null };
+            }
+            speakers.micGranted = true;
+            const stream = r.value;
+            return enumerateOutputs('enumerateDevices.afterMicrophone').then(function (again) {
+                try { stream.getTracks().forEach(function (t) { t.stop(); }); } catch (_) { note(); }
+                r.value = null;
+                return { gum: r, retry: again };
+            });
+        });
+    }
+
+    // Routable device entries from the chooser and an enumeration. A labelled list already
+    // seen on this page is not replaced by a later unlabelled (or empty) one.
+    function listFrom(picker, enumerated) {
+        const out = [];
+        const seen = {};
+        const add = function (d) {
+            if (!d || !d.id || seen[d.id]) return;
+            seen[d.id] = true;
+            out.push({ id: d.id, label: d.label || '' });
+        };
+        if (picker && picker.result === 'ok' && picker.value) add({ id: picker.value.deviceId, label: picker.value.label });
+        if (enumerated && enumerated.result === 'ok') enumerated.value.forEach(add);
+        const labelled = out.some(function (d) { return d.label; });
+        if (labelled) speakers._lastEnum = out;
+        else if (speakers._lastEnum && speakers._lastEnum.length) return speakers._lastEnum;
+        return out;
+    }
+
+    function discoveryMap(r) {
+        const m = {};
+        const order = ['picker', 'speakerPerm', 'micPerm', 'enumerate', 'ctxSink', 'elSink', 'session', 'deviceChange', 'getUserMedia', 'retry'];
+        for (let i = 0; i < order.length; i++) {
+            const x = r[order[i]];
+            if (!x) continue;
+            m[x.label] = x.result;
+            if (x.state) m[x.label + '.state'] = x.state;
+        }
+        return m;
+    }
+
+    let lastPlan = null;
+    let lastDiscovery = null;
+    // Run by the Join handler before the offer, with the chooser it started inside the click.
+    // `showCard(onContinue, onSkip)` raises the microphone card; it always has Skip, so this
+    // never waits on anything the user cannot end, and every call above is bounded.
+    async function prepareOutputsForJoin(showCard, pick) {
+        initSpeakers();
+        const r = {};
+        r.picker = await (pick || pickerRun || startPicker());
+        pickerRun = null;
+        r.speakerPerm = await querySpeakerPermission();
+        r.micPerm = await queryMicrophonePermission();
+        r.enumerate = await enumerateOutputs();
+        r.ctxSink = { label: 'AudioContext.setSinkId', result: speakers.hasCtxSink ? 'ok' : 'unsupported' };
+        r.elSink = { label: 'HTMLMediaElement.setSinkId', result: speakers.hasElemSink ? 'ok' : 'unsupported' };
+        r.session = { label: 'audioSession', result: speakers.hasAudioSession ? 'ok' : 'unsupported' };
+        r.deviceChange = { label: 'devicechange', result: speakers.hasDeviceChange ? 'ok' : 'unsupported' };
+
+        let devices = listFrom(r.picker, r.enumerate);
+        const plan = { action: 'report', reason: devices.length ? 'discovered' : (speakers.canCategory ? 'audio-session' : '') };
+        if (!devices.length && !speakers.canCategory) {
+            // Nothing routable from any API. The card only where a grant could change that.
+            const md = navigator.mediaDevices;
+            if (!md || typeof md.getUserMedia !== 'function') {
+                r.getUserMedia = { label: 'getUserMedia', result: 'unsupported' };
+                plan.reason = 'no-getUserMedia';
+            } else if (r.micPerm.state === 'denied') {
+                r.getUserMedia = { label: 'getUserMedia', result: 'denied' };
+                plan.reason = 'mic-denied';
+            } else if (!speakers.hasSinkApi) {
+                // No engine API could route a list even if a grant revealed one.
+                r.getUserMedia = { label: 'getUserMedia', result: 'unsupported' };
+                plan.reason = 'no-sink-api';
+            } else if (typeof showCard === 'function') {
+                plan.action = 'card';
+                const go = await new Promise(function (resolve) {
+                    try { showCard(function () { resolve(true); }, function () { resolve(false); }); } catch (_) { note(); resolve(false); }
+                });
+                if (!go) {
+                    r.getUserMedia = { label: 'getUserMedia', result: 'denied' };
+                    plan.answer = 'skipped';
+                } else {
+                    const primed = await primeWithMicrophone();
+                    r.getUserMedia = primed.gum;
+                    if (primed.retry) r.retry = primed.retry;
+                    plan.answer = primed.gum.result === 'ok' ? 'granted' : 'refused';
+                    devices = primed.retry ? listFrom(null, primed.retry) : devices;
+                }
+                plan.reason = devices.length ? 'after-microphone' : 'after-microphone-nothing';
+            }
+            if (!devices.length) plan.action = plan.action === 'card' ? 'card-default-only' : 'default-only';
+        }
+        noteOutputLabels(devices);
+        lastDiscovery = discoveryMap(r);
+        speakers._cache = { supported: speakers.supported, outputs: buildOutputs(devices) };
+        plan.outputs = speakers._cache.outputs.length;
+        plan.labelled = speakers.outputsLabelled;
+        plan.discovery = lastDiscovery;
+        enumStarted = true;
+        startDeviceWatch();
+        lastPlan = plan;
+        return plan;
+    }
+
+    // Kept for a caller that only wants the cached report (a second join on the same page, or
+    // a harness).
     let enumStarted = false;
-    async function enumerateBeforeJoin(showPermModal) {
-        if (enumStarted) return speakers._cache || { supported: speakers.supported, outputs: [] };
+    async function enumerateBeforeJoin() {
+        if (enumStarted) return speakers._cache || { supported: speakers.supported, outputs: buildOutputs([]) };
         enumStarted = true;
         initSpeakers();
-        if (!speakers.supported) return { supported: false, outputs: [] };
-
-        // Whatever is visible without any permission first: on Firefox and on any browser
-        // where the grant already exists that is the whole answer.
-        //
-        // Guarded the way `reEnumerateAndPost` is: on the picker path this runs *after* a
-        // granted `selectAudioOutput()` has already cached a labelled list, so an enumeration
-        // that comes back empty or unlabelled must not be allowed to downgrade it.
-        let enumerated = speakers.canSink ? await listOutputs() : [];
-        if (speakers.canSink) {
-            const hasLabels = enumerated.some((d) => d.label);
-            if ((!enumerated.length || !hasLabels) && speakers._lastEnum && speakers._lastEnum.length) {
-                enumerated = speakers._lastEnum;
-            } else if (hasLabels) {
-                speakers._lastEnum = enumerated;
-            }
-        }
-        noteOutputLabels(enumerated);
-        speakers._cache = { supported: speakers.supported, outputs: buildOutputs(enumerated) };
+        const r = await enumerateOutputs();
+        const devices = listFrom(null, r);
+        noteOutputLabels(devices);
+        speakers._cache = { supported: speakers.supported, outputs: buildOutputs(devices) };
         startDeviceWatch();
-
-        // Note the order: bit 9 tracks the *labels*, not the prompt. An enumeration that
-        // worked and came back with bare ids is exactly the case that now asks nothing and
-        // still has to be reported, or the host cannot tell "Output 1" from a device name.
-        let need = false;
-        try { need = await needsMicPermission(enumerated); } catch (_) { note(); }
-        if (!need || typeof showPermModal !== 'function') return speakers._cache;
-
-        const granted = await new Promise((resolve) => {
-            showPermModal(() => resolve(true), () => resolve(false));
-        });
-        if (!granted) return speakers._cache;
-        try {
-            await primeMicPermission();
-            const withGrant = speakers.canSink ? await listOutputs() : [];
-            if (withGrant.length) {
-                if (withGrant.some((d) => d.label)) speakers._lastEnum = withGrant;
-                noteOutputLabels(withGrant);
-                speakers._cache = { supported: speakers.supported, outputs: buildOutputs(withGrant) };
-            }
-        } catch (_) { note(); }
-        releasePrimedStream();
         return speakers._cache;
     }
 
-    // Firefox only resolves enumerateDevices() once the document has focus, so a
-    // backgrounded tab would wedge the 4 s poll on a promise that never settles.
-    const ENUM_TIMEOUT_MS = 3000;
+    // "Choose a speaker on this device…" is no longer offered: discovery now runs in full at
+    // every Connect. A host row saved with it before is ignored here and in `setSpeaker`.
+    function noteOutputChoiceRequest(sink) {
+        return sink === SE_CHOOSE ? 'ignored' : 'cleared';
+    }
+
+    function getOutputPlan() { return lastPlan; }
+
+    // The device watch's enumeration (API 8): the same call, bounded the same way.
     async function listOutputs() {
-        try {
-            const devs = await Promise.race([
-                navigator.mediaDevices.enumerateDevices(),
-                new Promise((r) => setTimeout(() => r(null), ENUM_TIMEOUT_MS)),
-            ]);
-            if (!devs) { note(); speakers.sawOutputs = false; return []; }
-            // Whether the browser reported any output at all, routable id or not. An engine
-            // without the grant still lists them (with empty ids), and that is an enumeration
-            // that worked: the default output plays fine, only the names and the choice are
-            // withheld. `needsMicPermission()` asks only when this is false.
-            speakers.sawOutputs = devs.some((d) => d.kind === 'audiooutput');
-            // A browser that has not granted the microphone yet reports every output with an
-            // empty deviceId. Those cannot be selected with setSinkId and the host cannot key a
-            // setting by them, so they are not reported.
-            return devs
-                .filter((d) => d.kind === 'audiooutput' && d.deviceId)
-                .map((d) => ({ id: d.deviceId, label: d.label || '' }));
-        } catch (_) {
-            note();
-            speakers.sawOutputs = false;
-            return [];
-        }
+        const r = await enumerateOutputs();
+        return r.result === 'ok' ? r.value : [];
     }
 
-    // Bare ids are routable but unreadable, and the host's picker is a list a person chooses
-    // from. Rather than spend a microphone prompt on the names, name them here — the default
-    // device by what it is, the rest by position — and tell the host they are generic so it
-    // never presents them as what the operating system calls the hardware.
-    function noteOutputLabels(enumerated) {
-        if (!speakers.canSink) return;
-        speakers.outputsLabelled = enumerated.some((d) => d.label);
-        speakers.labelsUnavailable = !speakers.outputsLabelled;
+    // Unlabelled ids are routable but unreadable, and the host's picker is a list a person
+    // chooses from: name them here — the default device by what it is, the rest by position —
+    // and tell the host they are generic (`labelled: false`) so it never presents them as what
+    // the operating system calls the hardware.
+    function noteOutputLabels(devices) {
+        const labelled = devices.length ? devices.some(function (d) { return d.label; }) : speakers.canCategory;
+        speakers.outputsLabelled = !!labelled;
+        speakers.labelsUnavailable = !labelled;
     }
 
-    function buildOutputs(enumerated) {
+    // What the host is told: the earpiece categories where they apply, every routable device,
+    // and, when there is nothing else, exactly one option — the default output.
+    function buildOutputs(devices) {
         const out = [];
         if (speakers.canCategory) {
             out.push({ id: SE_LOUDSPEAKER, label: 'Speaker' });
             out.push({ id: SE_EARPIECE, label: 'Earpiece' });
         }
-        if (speakers.canSink) {
-            let n = 0;
-            for (const d of enumerated) {
-                if (d.label) { out.push(d); continue; }
-                n++;
-                out.push({
-                    id: d.id,
-                    label: (d.id === 'default' || d.id === '') ? 'Default output' : 'Output ' + n,
-                });
-            }
+        let n = 0;
+        for (let i = 0; i < devices.length; i++) {
+            const d = devices[i];
+            if (d.label) { out.push({ id: d.id, label: d.label }); continue; }
+            n++;
+            out.push({ id: d.id, label: d.id === 'default' ? 'Default output' : 'Output ' + n });
         }
+        if (!out.length) out.push({ id: '', label: 'Default output' });
         return out;
     }
 
@@ -472,14 +582,14 @@
 
     async function acquireMicHold() {
         if (speakers.micHold) return true;
-        if (speakers.primedStream) {
-            speakers.micHold = speakers.primedStream;
-            speakers.primedStream = null;
-            return true;
-        }
-        if (!speakers.micGranted) return false;
+        // Reached only when the host operator chose the earpiece on an engine with no
+        // audioSession category (iOS before 16.4), where holding the microphone *is* the routing
+        // mechanism. It is the one permission the page can still raise during a session: the
+        // operator's choice is the request, the microphone must be held for as long as the
+        // earpiece is in use, and an iPhone has no fullscreen or pointer lock for it to drop.
         try {
             speakers.micHold = await navigator.mediaDevices.getUserMedia({ audio: true });
+            speakers.micGranted = true;
             return true;
         } catch (_) { speakers.micHold = null; return false; }
     }
@@ -533,6 +643,8 @@
         const md = navigator.mediaDevices;
         const onChange = () => {
             if (speakers.firstDeviceChange) { speakers.firstDeviceChange = false; return; }
+            // A refused id may be one that has just been plugged in.
+            speakers.refusedSink = null;
             if (speakers.debounceTimer) clearTimeout(speakers.debounceTimer);
             speakers.debounceTimer = setTimeout(reEnumerateAndPost, 500);
         };
@@ -618,8 +730,10 @@
         // lands and `setSpeakerIdentity` clears the change detection, so the first real post
         // is the one that goes out.
         if (!speakers.sessionId) return;
+        // `speakers.supported` is `false` until the probe runs; a post must never carry that.
+        initSpeakers();
         try {
-            const cache = speakers._cache || { supported: speakers.supported, outputs: [] };
+            const cache = speakers._cache || { supported: speakers.supported, outputs: buildOutputs([]) };
             const body = JSON.stringify({
                 sessionId: speakers.sessionId || '',
                 deviceToken: speakers.deviceToken || '',
@@ -640,6 +754,9 @@
                 // because the browser withheld the real ones. Omitted until something has
                 // enumerated, so the host can tell "not said" from "generic".
                 labelled: speakers.outputsLabelled === null ? undefined : speakers.outputsLabelled,
+                // What each discovery API answered at the join (`ok`, `unsupported`, `denied`,
+                // `empty`, `error`, `timeout`), keyed by API. docs/TELEMETRY.md.
+                discovery: lastDiscovery || undefined,
             });
             // The list is identical on all but a handful of ticks in a session, and the host
             // does the same work whether or not it changed. Re-POSTing it was a request per
@@ -671,6 +788,14 @@
         const raw = deviceId || '';
         const id = (raw === 'default') ? '' : raw;
         if (speakers.appliedSink === id) return true;
+        // The old "Choose a speaker on this device…" entry, still saved on some host rows: a
+        // request, not an output, so routing stays where it is.
+        if (id === SE_CHOOSE) return true;
+        // An id this engine has already refused, still saved on the host (the hardware it named
+        // is gone, or it belonged to another browser). Every /reconfig poll carries it, so it
+        // is refused once rather than retried — and re-routed — once a second. A device change
+        // clears the latch.
+        if (speakers.refusedSink === id) return false;
 
         if (id === SE_EARPIECE || id === SE_LOUDSPEAKER) {
             if (state.path === 'netEQ') { try { await revertSink(); } catch (_) { note(); } }
@@ -739,11 +864,6 @@
             }
 
             if (speakers.hasElemSink) {
-                if (!speakers.msd) {
-                    speakers.msd = state.ctx.createMediaStreamDestination();
-                    try { state.gain.disconnect(state.ctx.destination); } catch (_) { note(); }
-                    state.gain.connect(speakers.msd);
-                }
                 if (!speakers.sinkEl) {
                     const a = document.createElement('audio');
                     a.autoplay = true;
@@ -754,8 +874,17 @@
                     document.body.appendChild(a);
                     speakers.sinkEl = a;
                 }
-                speakers.sinkEl.srcObject = speakers.msd.stream;
+                // The sink first, the graph second. Re-routing the graph into the element before
+                // the engine had accepted the id left a refused id playing through an element
+                // on the default device — and re-assigning `srcObject` restarts the element, so
+                // a refused id retried once a second was a restart once a second.
                 await speakers.sinkEl.setSinkId(id);
+                if (!speakers.msd) {
+                    speakers.msd = state.ctx.createMediaStreamDestination();
+                    try { state.gain.disconnect(state.ctx.destination); } catch (_) { note(); }
+                    state.gain.connect(speakers.msd);
+                }
+                if (speakers.sinkEl.srcObject !== speakers.msd.stream) speakers.sinkEl.srcObject = speakers.msd.stream;
                 const p = speakers.sinkEl.play();
                 if (p && p.catch) p.catch(note);
                 speakers.appliedSink = id;
@@ -766,6 +895,7 @@
                 return true;
             }
         } catch (_) { note(); }
+        speakers.refusedSink = id;
         return false;
     }
 
@@ -795,40 +925,6 @@
             if (pending.fromPicker) sinkTier = SINK_TIER.selectAudioOutput;
             return true;
         }, function () { note(); return false; });
-    }
-
-    function canPickOutput() {
-        initSpeakers();
-        return !!speakers.hasSelectOut;
-    }
-
-    // `preferredId` pre-selects a device in the picker — the spec's `AudioOutputOptions` — which
-    // is what makes the re-offer after a failed host-initiated change land on the device the
-    // host actually asked for rather than on a bare list.
-    //
-    // A dismissed picker is not an error: it resolves `null`, the caller carries on with the
-    // default output, and `sinkTier` keeps saying whatever is true.
-    async function pickOutput(preferredId) {
-        initSpeakers();
-        if (!speakers.hasSelectOut) return null;
-        const md = navigator.mediaDevices;
-        try {
-            // One call, and only one. A rejection — the user dismissed it, or the engine does
-            // not know `preferredId` — is the end of it: a second `selectAudioOutput()` would
-            // need the transient activation the first one has already consumed, so a retry can
-            // only ever reject too.
-            const info = preferredId
-                ? await md.selectAudioOutput({ deviceId: preferredId })
-                : await md.selectAudioOutput();
-            if (!info || !info.deviceId) return null;
-            speakers.pendingSink = { id: info.deviceId, fromPicker: true };
-            if (state.ctx || state.audioEl) await applyPendingSink();
-            // A granted pick is what exposes output labels on these engines, so this is the
-            // enumeration worth reporting: the full labelled list plus the sink now in use.
-            await reEnumerateAndPost();
-            speakers.labelsUnavailable = false;
-            return { id: info.deviceId, label: info.label || '' };
-        } catch (_) { note(); return null; }
     }
 
     function setSpeakerIdentity(sessionId, deviceToken, joinId) {
@@ -959,6 +1055,20 @@
         if (typeof ms !== 'number' || !isFinite(ms)) return;
         state.videoDelayMs = ms;
         maybeUpdateTarget();
+    }
+
+    // A page open on the host machine itself plays into the very mix the host is capturing:
+    // the host's loopback takes it back, sends it again, and the result is an echo that repeats
+    // every round trip and never decays. The host's own speakers are already playing the audio,
+    // so this page's copy adds nothing but that loop — it starts muted.
+    let sameDeviceLogged = false;
+    function playbackMutedHere() {
+        const same = window.__SAME_DEVICE__ === true;
+        if (same && !sameDeviceLogged) {
+            sameDeviceLogged = true;
+            console.warn('[audio] this page is on the host machine; its playback is muted so the host does not capture it again');
+        }
+        return same;
     }
 
     function setMuted(m) {
@@ -1256,7 +1366,7 @@
             state.worker.postMessage(buf, [buf]);
         };
         state.path = 'webcodecs';
-        setMuted(false); // default unmuted when the host has enabled audio
+        setMuted(playbackMutedHere());
         console.log('[audio] fast path active: Opus over DataChannel → worker → ' +
             (state.sab ? 'shared-memory ring' : 'postMessage ring'));
     }
@@ -1289,7 +1399,7 @@
         const p = state.audioEl.play();
         if (p && p.catch) p.catch(() => {});
         state.path = 'netEQ';
-        setMuted(false);
+        setMuted(playbackMutedHere());
         console.log('[audio] fallback path active: standard Opus track (NetEQ)');
     }
 
@@ -1337,6 +1447,9 @@
             labelsUnavailable: !!speakers.labelsUnavailable,
             sinkTier: sinkTier,
             currentSink: speakers.appliedSink,
+            // How the outputs were found at the join: action, reason, the card's answer and the
+            // per-API `discovery` results that also go to the host.
+            outputPlan: lastPlan,
         };
     }
 
@@ -1376,10 +1489,12 @@
         teardown,
         initSpeakers,
         enumerateBeforeJoin,
-        needsMicPermission,
-        primeMicPermission,
-        canPickOutput,
-        pickOutput,
+        prepareOutputsForJoin,
+        startPicker,
+        noteOutputChoiceRequest,
+        getOutputPlan,
+        getDiscovery: () => lastDiscovery,
+        CHOOSE_OUTPUT: SE_CHOOSE,
         postOutputs,
         setSpeaker,
         setSpeakerIdentity,

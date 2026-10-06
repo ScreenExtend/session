@@ -33,8 +33,8 @@ const LOGO_SVG: &str = include_str!("../static/logo.svg");
 const TRANSFORM_WORKER_JS: &str = include_str!("../static/transform-worker.js");
 const INPUT_JS: &str = include_str!("../static/input.js");
 const AUDIO_JS: &str = include_str!("../static/audio.js");
-const AUDIO_WORKLET_JS: &str = include_str!("../static/audio-worklet.js");
 const AUDIO_WORKER_JS: &str = include_str!("../static/audio-worker.js");
+const AUDIO_WORKLET_JS: &str = include_str!("../static/audio-worklet.js");
 const NOSLEEP_JS: &str = include_str!("../static/nosleep.js");
 
 const SESSION_ID_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -243,8 +243,8 @@ async fn main() {
         .route("/transform-worker.js", get(worker))
         .route("/input.js", get(input_js))
         .route("/audio.js", get(audio_js))
-        .route("/audio-worklet.js", get(audio_worklet_js))
         .route("/audio-worker.js", get(audio_worker_js))
+        .route("/audio-worklet.js", get(audio_worklet_js))
         .route("/nosleep.js", get(nosleep_js))
         .route("/health", get(health))
         .route("/ice-config", get(ice_config))
@@ -319,6 +319,23 @@ fn asset(content_type: &'static str, body: &'static str) -> Response {
         .into_response()
 }
 
+// The page is served cross-origin isolated (COOP + COEP above), so every script that runs as a
+// dedicated worker or worklet must carry its own embedder policy, or the browser refuses to load
+// it and the page falls to its slower paths (the same fix the host made in server.rs).
+fn worker_script(body: &'static str) -> Response {
+    let mut resp = asset("text/javascript", body);
+    let h = resp.headers_mut();
+    h.insert(
+        header::HeaderName::from_static("cross-origin-embedder-policy"),
+        header::HeaderValue::from_static("require-corp"),
+    );
+    h.insert(
+        header::HeaderName::from_static("cross-origin-resource-policy"),
+        header::HeaderValue::from_static("same-origin"),
+    );
+    resp
+}
+
 async fn styles() -> Response {
     asset("text/css", STYLES_CSS)
 }
@@ -328,7 +345,7 @@ async fn logo() -> Response {
 }
 
 async fn worker() -> Response {
-    asset("text/javascript", TRANSFORM_WORKER_JS)
+    worker_script(TRANSFORM_WORKER_JS)
 }
 
 async fn input_js() -> Response {
@@ -340,11 +357,11 @@ async fn audio_js() -> Response {
 }
 
 async fn audio_worklet_js() -> Response {
-    asset("text/javascript", AUDIO_WORKLET_JS)
+    worker_script(AUDIO_WORKLET_JS)
 }
 
 async fn audio_worker_js() -> Response {
-    asset("text/javascript", AUDIO_WORKER_JS)
+    worker_script(AUDIO_WORKER_JS)
 }
 
 async fn nosleep_js() -> Response {
