@@ -251,7 +251,8 @@ async fn main() {
         .route("/net-config", get(net_config))
         .route("/whep", post(tunnel))
         .route("/reconfig", get(tunnel))
-        .route("/leave", post(tunnel))
+        // the page's last-resort goodbye is an image request, so /leave is also a GET
+        .route("/leave", post(tunnel).get(tunnel))
         // Posted by audio.js when the output list changes. Tunnelled rather than answered here so
         // the host can attach the list to the join once it handles the route; a host that does
         // not answers 404, which the page ignores.
@@ -445,7 +446,8 @@ async fn tunnel(
         "requestId": request_id,
         "sessionId": session_id,
         "clientId": cid,
-        "method": method.as_str(),
+        // hosts accept the goodbye only as a POST, so a GET /leave is forwarded as one
+        "method": if path == "/leave" { "POST" } else { method.as_str() },
         // `path` stays bare and the query (the page's `?join=<id>`) rides in its own field:
         // released hosts match the path exactly, so folding the query into it would make them
         // answer 404 to every `/reconfig` and `/leave`.
