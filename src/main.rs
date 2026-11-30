@@ -36,6 +36,9 @@ const AUDIO_JS: &str = include_str!("../static/audio.js");
 const AUDIO_WORKER_JS: &str = include_str!("../static/audio-worker.js");
 const AUDIO_WORKLET_JS: &str = include_str!("../static/audio-worklet.js");
 const NOSLEEP_JS: &str = include_str!("../static/nosleep.js");
+const I18N_JS: &str = include_str!("../static/i18n.js");
+// The page's string table, embedded into the page in place of `__SE_I18N__` (see `i18n_literal`).
+const I18N_EN_JSON: &str = include_str!("../static/i18n/en.json");
 
 const SESSION_ID_ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const HEARTBEAT_SEC: u64 = 20;
@@ -246,6 +249,7 @@ async fn main() {
         .route("/audio-worker.js", get(audio_worker_js))
         .route("/audio-worklet.js", get(audio_worklet_js))
         .route("/nosleep.js", get(nosleep_js))
+        .route("/i18n.js", get(i18n_js))
         .route("/health", get(health))
         .route("/ice-config", get(ice_config))
         .route("/net-config", get(net_config))
@@ -280,11 +284,52 @@ async fn main() {
     .expect("server error");
 }
 
+/// The page with its placeholders filled, built once: the relay is never on the host's machine,
+/// and the string table is the one compiled in.
+fn index_page() -> &'static str {
+    static PAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PAGE.get_or_init(|| {
+        INDEX_HTML
+            .replace("__SAME_DEVICE_FLAG__", "false")
+            .replace("__SE_I18N__", i18n_literal())
+    })
+}
+
+/// `static/i18n/en.json` as a JavaScript literal that is safe inside an inline `<script>`.
+fn i18n_literal() -> &'static str {
+    static CELL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| to_script_literal(I18N_EN_JSON))
+}
+
+/// Re-serialises the JSON, which validates it, then escapes what could end the `<script>`
+/// element or an old engine's string literal. Those characters only ever occur inside JSON
+/// strings, where a `\u` escape means the same thing. A table that does not parse becomes `{}`,
+/// and the page falls back to showing keys rather than failing to load.
+fn to_script_literal(raw: &str) -> String {
+    let value = serde_json::from_str::<Value>(raw).unwrap_or_else(|e| {
+        tracing::error!("client string table does not parse: {e}");
+        Value::Object(serde_json::Map::new())
+    });
+    let json = value.to_string();
+    let mut out = String::with_capacity(json.len() + 16);
+    for c in json.chars() {
+        match c {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            // line terminators inside a string literal before ES2019
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 async fn index(headers: HeaderMap) -> Response {
-    let html = INDEX_HTML.replace("__SAME_DEVICE_FLAG__", "false");
     let mut resp = (
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        html,
+        index_page(),
     )
         .into_response();
     let h = resp.headers_mut();
@@ -367,6 +412,10 @@ async fn audio_worker_js() -> Response {
 
 async fn nosleep_js() -> Response {
     asset("text/javascript", NOSLEEP_JS)
+}
+
+async fn i18n_js() -> Response {
+    asset("text/javascript", I18N_JS)
 }
 
 async fn health() -> &'static str {
@@ -800,4 +849,35 @@ fn ip_hash(salt: &str, headers: &HeaderMap, peer: &SocketAddr) -> String {
         "sha256:{}",
         base64::engine::general_purpose::STANDARD_NO_PAD.encode(digest)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_string_table_parses_and_is_script_safe() {
+        let parsed: Value =
+            serde_json::from_str(I18N_EN_JSON).expect("static/i18n/en.json is valid JSON");
+        let lit = i18n_literal();
+        assert!(!lit.contains('<') && !lit.contains('>'));
+        assert_eq!(serde_json::from_str::<Value>(lit).unwrap(), parsed);
+    }
+
+    #[test]
+    fn markup_inside_a_string_cannot_close_the_script() {
+        let lit = to_script_literal(r#"{"a":"</script>&\u2028"}"#);
+        assert_eq!(lit, r#"{"a":"\u003c/script\u003e\u0026\u2028"}"#);
+        assert_eq!(
+            serde_json::from_str::<Value>(&lit).unwrap()["a"],
+            "</script>&\u{2028}"
+        );
+        assert_eq!(to_script_literal("{not json"), "{}");
+    }
+
+    #[test]
+    fn the_served_page_has_no_placeholder_left() {
+        let page = index_page();
+        assert!(!page.contains("__SE_I18N__") && !page.contains("__SAME_DEVICE_FLAG__"));
+    }
 }
