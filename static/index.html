@@ -388,7 +388,7 @@
             // Per-page-load name for this tab's offers, sent with every `POST /whep`. A first join
             // whose answer is lost has no join id for its retry; by this id the host recognises the
             // retry as the attempt in flight instead of building a second session and display.
-            var attemptId = (function () {
+            function mintAttemptId() {
                 var b = new Uint8Array(16);
                 try { window.crypto.getRandomValues(b); } catch (_) {
                     for (var i = 0; i < 16; i++) b[i] = Math.floor(Math.random() * 256);
@@ -396,7 +396,8 @@
                 var hex = '';
                 for (var k = 0; k < 16; k++) hex += (b[k] < 16 ? '0' : '') + b[k].toString(16);
                 return hex;
-            })();
+            }
+            var attemptId = mintAttemptId();
 
             function setJoinId(id) {
                 currentJoinId = id || '';
@@ -544,7 +545,8 @@
             window.SEHealth = {
                 alive: markAlive,
                 bye(code) {
-                    kickDevice(byeMessage(code));
+                    if (code === BYE_REMOVED) removedByHost();
+                    else kickDevice(byeMessage(code));
                 },
             };
 
@@ -793,6 +795,21 @@
                 if (kicked) return;
                 kicked = true;
                 restorePreJoinPage(msg || seT('error.removed'), false);
+            }
+
+            // The host removed this device. Its join and this page load's attempt are gone for good
+            // and so is the code it joined with: the next offer is a fresh join with the code the
+            // person types, never an automatic one on the old join (the host answers that with 410
+            // whatever code it carries).
+            function removedByHost() {
+                setJoinId('');
+                attemptId = mintAttemptId();
+                if (joinData) joinData.otp = '';
+                try {
+                    otpInputs.forEach(function (input) { input.value = ''; input.classList.remove('filled'); });
+                    validate();
+                } catch (_) { noteSuppressed(); }
+                kickDevice(REMOVED_TEXT);
             }
 
             // While `reconfiguring` is set every recovery path returns early (the probe tick, the
@@ -1777,6 +1794,7 @@
                 if (!keepJoin) releaseJoin();
                 releaseIceHold();
                 iceEverConnected = false;
+                clearConnectDeadline();
                 streamInputArmed = false;
                 // before the input teardown, whose host-state reset must find nothing to release
                 clearPicturePending();
@@ -2228,6 +2246,14 @@
             const TRANSFORM_START_TIMEOUT_MS = 2500;
             const FRAME_WATCHDOG_MS = 5000;
             const WHEP_TIMEOUT_MS = 10000;
+            // The host closes a join whose connection never came up after 20 s (its
+            // FIRST_BYTE_WINDOW) and takes its display down, and nothing reaches the page to say
+            // so: ICE never formed. This is the page's half of the same deadline.
+            const CONNECT_DEADLINE_MS = 20000;
+            let connectDeadline = 0;
+            function clearConnectDeadline() {
+                if (connectDeadline) { clearTimeout(connectDeadline); connectDeadline = 0; }
+            }
             const ANSWER_TIMEOUT_TEXT = seT('error.answerTimeout');
             // A refused POST /whep. Its status and body go to the console only: the form shows a
             // sentence from the string table for what happened (`joinErrorText`), and classifying
@@ -2307,6 +2333,8 @@
             // `keepJoin`: the same session offering again. `teardownSession` decides whether
             // `currentJoinId` survives, so the body always presents it (empty on a fresh join).
             async function start(preferWebCodecs, keepJoin) {
+                // a kicked or removed page offers again only from Connect, which clears `kicked`
+                if (kicked) return;
                 teardownSession(keepJoin);
                 attachVideo();
                 // after teardownSession, so this call owns the newest generation
@@ -2649,6 +2677,7 @@
                             // the hold protects nothing: the picture must not wait on the last
                             // PATCH being acknowledged
                             iceEverConnected = true;
+                            clearConnectDeadline();
                             iceSettled();
                             armTransformWatchdog();
                             // the <video> path has no WebCodecs frame to wait for, forced or not
@@ -2745,7 +2774,7 @@
                     if (resp.status === 401) throw whepRefusal(resp, await resp.text());
                     // the host removed this device while this page held a join: final, like a
                     // kick, so no recovery path offers again on that join
-                    if (resp.status === 410) { kickDevice(REMOVED_TEXT); return; }
+                    if (resp.status === 410) { removedByHost(); return; }
                     if (!resp.ok) throw whepRefusal(resp, await resp.text());
                     // an answer arrived, so a later lost one gets its own retry
                     answerRetried = false;
@@ -2792,6 +2821,14 @@
                     if (stale()) return;
                     await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
                     if (stale()) return;
+                    // the join is kept: a host still holding a display for it (one that was
+                    // connected before, inside its grace) continues there on the next Connect
+                    clearConnectDeadline();
+                    connectDeadline = setTimeout(function () {
+                        connectDeadline = 0;
+                        if (stale() || iceEverConnected) return;
+                        linkLost(seT('error.connectionFailed'));
+                    }, CONNECT_DEADLINE_MS);
 
                     try {
                         if (window.SEAudio) {
