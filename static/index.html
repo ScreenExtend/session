@@ -2229,11 +2229,66 @@
             const FRAME_WATCHDOG_MS = 5000;
             const WHEP_TIMEOUT_MS = 10000;
             const ANSWER_TIMEOUT_TEXT = seT('error.answerTimeout');
-            // a failed POST carries its status, so classifying it never reads the (translated) message
-            function httpError(message, status) {
-                const e = new Error(message);
-                e.httpStatus = status;
+            // A refused POST /whep. Its status and body go to the console only: the form shows a
+            // sentence from the string table for what happened (`joinErrorText`), and classifying
+            // it (`setupFailureAction`) reads the status, never the text.
+            function whepRefusal(resp, body) {
+                const e = new Error('WHEP POST failed: ' + resp.status + ' ' + body);
+                e.httpStatus = resp.status;
+                e.errorCode = '';
+                e.retryAfter = NaN;
+                try {
+                    e.errorCode = resp.headers.get('X-SE-Error') || '';
+                    e.retryAfter = parseInt(resp.headers.get('Retry-After'), 10);
+                } catch (_) { noteSuppressed(); }
                 return e;
+            }
+            // The refusal codes the host and the relay send in `X-SE-Error`, beside an English body
+            // that only an older page shows.
+            const REFUSAL_KEYS = {
+                invalid_credentials: 'error.invalidCredentials',
+                banned: 'error.banned',
+                removed: 'error.removedByHost',
+                joins_paused: 'error.joinsPaused',
+                otp_locked: 'error.otpLocked',
+                rate_limited: 'error.rateLimited',
+                display_busy: 'error.displayBusy',
+                display_pending: 'error.displayPending',
+                bad_request: 'error.badRequest',
+                join_failed: 'error.joinFailed',
+                host_offline: 'error.hostOffline',
+                host_gone: 'error.hostGone',
+                host_timeout: 'error.answerTimeout',
+            };
+            // A host or relay without codes still says enough by its status alone.
+            const REFUSAL_STATUS_KEYS = {
+                401: 'error.invalidCredentials',
+                403: 'error.banned',
+                410: 'error.removedByHost',
+                429: 'error.rateLimited',
+                502: 'error.hostGone',
+                503: 'error.hostOffline',
+                504: 'error.answerTimeout',
+            };
+            function refusalText(status, code, retryAfter) {
+                const has = Object.prototype.hasOwnProperty;
+                let key = code && has.call(REFUSAL_KEYS, code) ? REFUSAL_KEYS[code]
+                    : has.call(REFUSAL_STATUS_KEYS, status) ? REFUSAL_STATUS_KEYS[status]
+                    : 'error.whepPostFailed';
+                const seconds = retryAfter > 0 ? retryAfter : 0;
+                if ((key === 'error.joinsPaused' || key === 'error.otpLocked') && !seconds) key = 'error.rateLimited';
+                return seT(key, { status: status, seconds: seconds });
+            }
+            // What the join form says about a failed join: always a sentence from the string table.
+            // A server's body and the browser's own error text stay in the console.
+            function joinErrorText(err) {
+                if (!err) return seT('error.connectionFailed');
+                if (err.httpStatus) return refusalText(err.httpStatus, err.errorCode || '', err.retryAfter);
+                const msg = String(err.message || '');
+                if (msg === ANSWER_TIMEOUT_TEXT) return msg;
+                if (msg === seT('error.invalidCredentials')) return msg;
+                if (/Failed to fetch|NetworkError|network error|Load failed/i.test(msg)) return seT('error.network');
+                return seT('error.connectionFailed');
             }
 
             // A host-side failure (no answer in time, a refused POST, a dropped connection) says
@@ -2687,11 +2742,11 @@
                         if (whepTimer) clearTimeout(whepTimer);
                     }
                     if (stale()) return;
-                    if (resp.status === 401) throw httpError(seT('error.invalidCredentials'), 401);
+                    if (resp.status === 401) throw whepRefusal(resp, await resp.text());
                     // the host removed this device while this page held a join: final, like a
                     // kick, so no recovery path offers again on that join
                     if (resp.status === 410) { kickDevice(REMOVED_TEXT); return; }
-                    if (!resp.ok) throw httpError(seT('error.whepPostFailed', { status: resp.status, body: await resp.text() }), resp.status);
+                    if (!resp.ok) throw whepRefusal(resp, await resp.text());
                     // an answer arrived, so a later lost one gets its own retry
                     answerRetried = false;
                     // read before anything can return: the join was accepted, and a rejoin (the
@@ -2778,7 +2833,7 @@
                     } else {
                         // the join is kept: a reconnect presents it, and a host still holding a
                         // display for it continues there instead of building a second one
-                        restorePreJoinPage(errorText(err), true);
+                        restorePreJoinPage(joinErrorText(err), true);
                     }
                 }
             }

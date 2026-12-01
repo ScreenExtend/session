@@ -457,16 +457,23 @@ async fn tunnel(
         if !relay.whep_limiter.check(&format!("cid:{cid}"))
             || !relay.whep_limiter.check(&format!("ip:{ip}"))
         {
-            return finish(
+            return refuse(
                 StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
                 "too many requests",
                 set_cookie,
-                "text/plain",
             );
         }
         match parse_session_id(&body) {
             Some(s) if valid_session_id(&s) => s,
-            _ => return finish(StatusCode::BAD_REQUEST, "bad request", set_cookie, "text/plain"),
+            _ => {
+                return refuse(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    "bad request",
+                    set_cookie,
+                )
+            }
         }
     } else {
         match relay.cid_sessions.get(&cid).map(|e| e.clone()) {
@@ -479,7 +486,14 @@ async fn tunnel(
 
     let host = match relay.sessions.get(&session_id) {
         Some(h) if !h.draining.load(Ordering::Relaxed) => h.clone(),
-        _ => return finish(StatusCode::SERVICE_UNAVAILABLE, "host offline", set_cookie, "text/plain"),
+        _ => {
+            return refuse(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "host_offline",
+                "host offline",
+                set_cookie,
+            )
+        }
     };
 
     if path == "/whep" {
@@ -514,7 +528,12 @@ async fn tunnel(
 
     if host.tx.send(Message::Text(msg.to_string().into())).is_err() {
         host.pending.remove(&request_id);
-        return finish(StatusCode::BAD_GATEWAY, "host gone", set_cookie, "text/plain");
+        return refuse(
+            StatusCode::BAD_GATEWAY,
+            "host_gone",
+            "host gone",
+            set_cookie,
+        );
     }
 
     let timeout = route_timeout(path);
@@ -522,15 +541,20 @@ async fn tunnel(
         Ok(Ok(resp)) => build_tunnel_response(resp, set_cookie),
         Ok(Err(_)) => {
             host.pending.remove(&request_id);
-            finish(StatusCode::BAD_GATEWAY, "host gone", set_cookie, "text/plain")
+            refuse(
+                StatusCode::BAD_GATEWAY,
+                "host_gone",
+                "host gone",
+                set_cookie,
+            )
         }
         Err(_) => {
             host.pending.remove(&request_id);
-            finish(
+            refuse(
                 StatusCode::GATEWAY_TIMEOUT,
+                "host_timeout",
                 "host did not respond",
                 set_cookie,
-                "text/plain",
             )
         }
     }
@@ -562,8 +586,14 @@ fn build_tunnel_response(resp: SignalResponse, set_cookie: Option<String>) -> Re
     }
     // `x-device-token` is what a rejoin presents instead of the OTP, and `x-join-id` is the only
     // way a relayed page learns which session it holds: there is no `Location` through the
-    // tunnel. Same-origin, so no CORS exposure is needed.
-    for name in ["x-device-token", "x-join-id"] {
+    // tunnel. `x-se-error` and `retry-after` say why the host refused a join, which the page
+    // turns into its own sentence. Same-origin, so no CORS exposure is needed.
+    for name in [
+        "x-device-token",
+        "x-join-id",
+        ERROR_CODE_HEADER,
+        "retry-after",
+    ] {
         let value = resp.headers.as_object().and_then(|h| {
             h.iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case(name))
@@ -576,6 +606,25 @@ fn build_tunnel_response(resp: SignalResponse, set_cookie: Option<String>) -> Re
     }
     no_store(out.headers_mut());
     apply_set_cookie(&mut out, set_cookie);
+    out
+}
+
+/// The header that names a refusal for the client page: a stable code the page maps to a
+/// translated sentence. The body stays readable English, which is what an older page shows.
+const ERROR_CODE_HEADER: &str = "x-se-error";
+
+/// A refusal the relay makes itself, with its code beside the readable body.
+fn refuse(
+    status: StatusCode,
+    code: &'static str,
+    body: &'static str,
+    set_cookie: Option<String>,
+) -> Response {
+    let mut out = finish(status, body, set_cookie, "text/plain");
+    out.headers_mut().insert(
+        header::HeaderName::from_static(ERROR_CODE_HEADER),
+        header::HeaderValue::from_static(code),
+    );
     out
 }
 
@@ -873,6 +922,37 @@ mod tests {
             "</script>&\u{2028}"
         );
         assert_eq!(to_script_literal("{not json"), "{}");
+    }
+
+    #[test]
+    fn a_relay_refusal_names_itself_beside_its_readable_body() {
+        let r = refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "host_offline",
+            "host offline",
+            None,
+        );
+        assert_eq!(r.headers()[ERROR_CODE_HEADER], "host_offline");
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn a_host_refusal_reaches_the_page_with_its_code_and_wait() {
+        let resp = SignalResponse {
+            status: 429,
+            headers: json!({
+                "content-type": "text/plain",
+                "x-se-error": "otp_locked",
+                "retry-after": "31",
+                "x-not-forwarded": "1",
+            }),
+            body: "too many invalid OTP attempts; try again in 31s".to_string(),
+        };
+        let out = build_tunnel_response(resp, None);
+        assert_eq!(out.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(out.headers()[ERROR_CODE_HEADER], "otp_locked");
+        assert_eq!(out.headers()[header::RETRY_AFTER], "31");
+        assert!(out.headers().get("x-not-forwarded").is_none());
     }
 
     #[test]
