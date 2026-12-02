@@ -152,10 +152,7 @@ impl RateLimiter {
 
     fn check(&self, key: &str) -> bool {
         let now = Instant::now();
-        let mut entry = self
-            .windows
-            .entry(key.to_string())
-            .or_insert((now, 0));
+        let mut entry = self.windows.entry(key.to_string()).or_insert((now, 0));
         let (start, count) = *entry;
         if now.duration_since(start) > self.window {
             *entry = (now, 1);
@@ -168,6 +165,17 @@ impl RateLimiter {
         }
     }
 
+    /// Whole seconds until `key`'s window resets, at least 1: what a refusal's `Retry-After` says.
+    fn retry_after(&self, key: &str) -> u64 {
+        let Some(entry) = self.windows.get(key) else {
+            return 1;
+        };
+        let left = self
+            .window
+            .saturating_sub(Instant::now().duration_since(entry.0));
+        left.as_secs().max(1)
+    }
+
     fn sweep(&self) {
         let now = Instant::now();
         self.windows
@@ -175,10 +183,15 @@ impl RateLimiter {
     }
 }
 
+/// How long a cookie's route to a session is kept: the cookie's own lifetime, plus an hour.
+const CID_ROUTE_TTL: Duration = Duration::from_secs(25 * 3600);
+
 #[derive(Clone)]
 struct Relay {
     sessions: Arc<DashMap<String, HostConn>>,
-    cid_sessions: Arc<DashMap<String, String>>,
+    /// The session each browser cookie last joined, and when that route was last used. Only a
+    /// fallback: a page that names its session with `?sid=` is routed by that.
+    cid_sessions: Arc<DashMap<String, (String, Instant)>>,
     whep_limiter: Arc<RateLimiter>,
     register_limiter: Arc<RateLimiter>,
     cfg: Config,
@@ -206,8 +219,7 @@ struct SignalResponse {
 async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
 
@@ -215,15 +227,22 @@ async fn main() {
     let body_limit = cfg.body_limit;
 
     fn env_u32(key: &str, default: u32) -> u32 {
-        std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+        std::env::var(key)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
     }
     let rate_window = Duration::from_secs(env_u32("RATE_WINDOW_SECS", 60) as u64);
     let whep_limiter = Arc::new(RateLimiter::new(env_u32("WHEP_RATE_MAX", 30), rate_window));
-    let register_limiter = Arc::new(RateLimiter::new(env_u32("REGISTER_RATE_MAX", 60), rate_window));
+    let register_limiter = Arc::new(RateLimiter::new(
+        env_u32("REGISTER_RATE_MAX", 60),
+        rate_window,
+    ));
 
+    let cid_sessions: Arc<DashMap<String, (String, Instant)>> = Arc::new(DashMap::new());
     let relay = Relay {
         sessions: Arc::new(DashMap::new()),
-        cid_sessions: Arc::new(DashMap::new()),
+        cid_sessions: cid_sessions.clone(),
         whep_limiter: whep_limiter.clone(),
         register_limiter: register_limiter.clone(),
         cfg,
@@ -236,6 +255,8 @@ async fn main() {
             tick.tick().await;
             whep_limiter.sweep();
             register_limiter.sweep();
+            // one entry per browser that ever joined, otherwise kept until the process restarts
+            sweep_routes(&cid_sessions, Instant::now());
         }
     });
 
@@ -333,7 +354,10 @@ async fn index(headers: HeaderMap) -> Response {
     )
         .into_response();
     let h = resp.headers_mut();
-    h.insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-cache"));
+    h.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache"),
+    );
     h.insert(
         header::HeaderName::from_static("cross-origin-opener-policy"),
         header::HeaderValue::from_static("same-origin"),
@@ -342,11 +366,11 @@ async fn index(headers: HeaderMap) -> Response {
         header::HeaderName::from_static("cross-origin-embedder-policy"),
         header::HeaderValue::from_static("require-corp"),
     );
-    if read_cid(&headers).is_none() {
-        let cid = mint_cid();
-        if let Ok(v) = cookie_header(&cid).parse() {
-            resp.headers_mut().insert(header::SET_COOKIE, v);
-        }
+    // Re-sent on every load, not only when absent: the cookie's 24 h counts from the last time it
+    // was set, so a long session no longer loses its route partway through.
+    let cid = read_cid(&headers).unwrap_or_else(mint_cid);
+    if let Ok(v) = cookie_header(&cid).parse() {
+        resp.headers_mut().insert(header::SET_COOKIE, v);
     }
     resp
 }
@@ -428,10 +452,11 @@ async fn ice_config(State(relay): State<Relay>) -> Response {
     resp
 }
 
-// Deliberately no `trickleIce`: the page trickles only on `trickleIce === true`, and a trickled
-// candidate is a `PATCH /whep/{id}` that neither this relay nor the host tunnel carries.
+// `trickleIce` false: the page trickles only on `trickleIce === true`, and a trickled candidate is
+// a `PATCH /whep/{id}` that neither this relay nor the host tunnel carries. `relayed` makes the
+// page wait past this relay's own 15 s for the host's answer.
 async fn net_config() -> Response {
-    Json(json!({ "httpsPort": 443, "trickleIce": false })).into_response()
+    Json(json!({ "httpsPort": 443, "trickleIce": false, "relayed": true })).into_response()
 }
 
 async fn tunnel(
@@ -444,25 +469,27 @@ async fn tunnel(
 ) -> Response {
     let path = uri.path();
 
-    let (cid, set_cookie) = match read_cid(&headers) {
-        Some(c) => (c, None),
-        None => {
-            let c = mint_cid();
-            (c.clone(), Some(c))
-        }
-    };
+    // set on every answer, which slides its 24 h along with the session
+    let cid = read_cid(&headers).unwrap_or_else(mint_cid);
+    let set_cookie = Some(cid.clone());
 
     let session_id = if path == "/whep" {
         let ip = client_ip(&headers, &peer);
-        if !relay.whep_limiter.check(&format!("cid:{cid}"))
-            || !relay.whep_limiter.check(&format!("ip:{ip}"))
-        {
-            return refuse(
+        let (by_cid, by_ip) = (format!("cid:{cid}"), format!("ip:{ip}"));
+        if !relay.whep_limiter.check(&by_cid) || !relay.whep_limiter.check(&by_ip) {
+            let wait = relay
+                .whep_limiter
+                .retry_after(&by_cid)
+                .max(relay.whep_limiter.retry_after(&by_ip));
+            let mut out = refuse(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limited",
                 "too many requests",
                 set_cookie,
             );
+            out.headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from(wait));
+            return out;
         }
         match parse_session_id(&body) {
             Some(s) if valid_session_id(&s) => s,
@@ -476,7 +503,7 @@ async fn tunnel(
             }
         }
     } else {
-        match relay.cid_sessions.get(&cid).map(|e| e.clone()) {
+        match route_session(&relay.cid_sessions, &cid, uri.query().unwrap_or("")) {
             Some(s) => s,
             None => {
                 return finish(StatusCode::NO_CONTENT, "", set_cookie, "text/plain");
@@ -497,7 +524,9 @@ async fn tunnel(
     };
 
     if path == "/whep" {
-        relay.cid_sessions.insert(cid.clone(), session_id.clone());
+        relay
+            .cid_sessions
+            .insert(cid.clone(), (session_id.clone(), Instant::now()));
     }
 
     let request_id = mint_id("r_");
@@ -628,7 +657,12 @@ fn refuse(
     out
 }
 
-fn finish(status: StatusCode, body: &'static str, set_cookie: Option<String>, ct: &str) -> Response {
+fn finish(
+    status: StatusCode,
+    body: &'static str,
+    set_cookie: Option<String>,
+    ct: &str,
+) -> Response {
     let mut out = Response::new(body.to_string().into());
     *out.status_mut() = status;
     if let Ok(v) = ct.parse() {
@@ -648,7 +682,10 @@ fn apply_set_cookie(out: &mut Response, set_cookie: Option<String>) {
 }
 
 fn no_store(headers: &mut HeaderMap) {
-    headers.insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
 }
 
 async fn host_ws(
@@ -751,21 +788,29 @@ fn handle_register(
     let sid = v.get("sessionId").and_then(Value::as_str).unwrap_or("");
 
     if !relay.register_limiter.check(ip) {
-        let _ = host
-            .tx
-            .send(register_error(sid, "rate_limited", "too many register attempts"));
+        let _ = host.tx.send(register_error(
+            sid,
+            "rate_limited",
+            "too many register attempts",
+        ));
         return;
     }
 
     if !valid_session_id(sid) {
-        let _ = host.tx.send(register_error(sid, "invalid_session", "malformed session ID"));
+        let _ = host.tx.send(register_error(
+            sid,
+            "invalid_session",
+            "malformed session ID",
+        ));
         return;
     }
     if let Some(p) = v.get("protocol").and_then(Value::as_u64) {
         if p != 1 {
-            let _ = host
-                .tx
-                .send(register_error(sid, "version_unsupported", "protocol must be 1"));
+            let _ = host.tx.send(register_error(
+                sid,
+                "version_unsupported",
+                "protocol must be 1",
+            ));
             return;
         }
     }
@@ -773,7 +818,11 @@ fn handle_register(
     if let Some(existing) = relay.sessions.get(sid) {
         if !existing.draining.load(Ordering::Relaxed) && existing.conn_id != host.conn_id {
             drop(existing);
-            let _ = host.tx.send(register_error(sid, "session_taken", "session already hosted"));
+            let _ = host.tx.send(register_error(
+                sid,
+                "session_taken",
+                "session already hosted",
+            ));
             return;
         }
     }
@@ -835,10 +884,38 @@ fn parse_session_id(body: &Bytes) -> Option<String> {
 
 fn forward_headers(headers: &HeaderMap) -> Value {
     let mut out = serde_json::Map::new();
-    if let Some(ct) = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+    if let Some(ct) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
         out.insert("content-type".to_string(), Value::String(ct.to_string()));
     }
     Value::Object(out)
+}
+
+/// The session a session-scoped request (`/reconfig`, `/leave`, `/audio-outputs`) belongs to.
+///
+/// The page names it with `?sid=`, and that wins: a cookie is shared by every tab of the browser,
+/// so two tabs joined to two hosts share one route, and a cookie that was blocked, expired or
+/// minted after a relay restart has none. The cookie's route is the fallback for an older page.
+fn route_session(
+    routes: &DashMap<String, (String, Instant)>,
+    cid: &str,
+    query: &str,
+) -> Option<String> {
+    let named = query.split('&').find_map(|kv| kv.strip_prefix("sid="));
+    if let Some(sid) = named {
+        if valid_session_id(sid) {
+            return Some(sid.to_string());
+        }
+    }
+    let mut route = routes.get_mut(cid)?;
+    route.1 = Instant::now();
+    Some(route.0.clone())
+}
+
+fn sweep_routes(routes: &DashMap<String, (String, Instant)>, now: Instant) {
+    routes.retain(|_, (_, used)| now.duration_since(*used) <= CID_ROUTE_TTL);
 }
 
 fn read_cid(headers: &HeaderMap) -> Option<String> {
@@ -871,12 +948,17 @@ fn cookie_header(cid: &str) -> String {
     format!("se_cid={cid}; Path=/; Max-Age=86400; Secure; HttpOnly; SameSite=Lax")
 }
 
+/// The client's address, for the per-address rate limit and the host's address hash.
+///
+/// The last `X-Forwarded-For` entry, not the first: a client can send its own header, and the
+/// proxy in front of this relay appends the address it actually saw, so only the rightmost entry
+/// is not the client's to choose.
 fn client_ip(headers: &HeaderMap, peer: &SocketAddr) -> String {
     headers
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(|s| s.trim().to_string())
+        .and_then(|v| v.rsplit(',').map(str::trim).find(|s| !s.is_empty()))
+        .map(|s| s.to_string())
         .or_else(|| {
             headers
                 .get("x-real-ip")
@@ -953,6 +1035,80 @@ mod tests {
         assert_eq!(out.headers()[ERROR_CODE_HEADER], "otp_locked");
         assert_eq!(out.headers()[header::RETRY_AFTER], "31");
         assert!(out.headers().get("x-not-forwarded").is_none());
+    }
+
+    #[test]
+    fn a_named_session_wins_over_the_cookie_route() {
+        let routes = DashMap::new();
+        routes.insert(
+            "c_1".to_string(),
+            ("ABCDEFGHJKLM".to_string(), Instant::now()),
+        );
+        assert_eq!(
+            route_session(&routes, "c_1", "join=ab&sid=MLKJHGFEDCBA").as_deref(),
+            Some("MLKJHGFEDCBA")
+        );
+        // the cookie route covers an older page that names nothing
+        assert_eq!(
+            route_session(&routes, "c_1", "join=ab").as_deref(),
+            Some("ABCDEFGHJKLM")
+        );
+        // a blocked or new cookie still reaches the session the page names
+        assert_eq!(
+            route_session(&routes, "c_new", "join=ab&sid=MLKJHGFEDCBA").as_deref(),
+            Some("MLKJHGFEDCBA")
+        );
+        // a malformed id is ignored, not forwarded
+        assert_eq!(route_session(&routes, "c_new", "sid=nope").as_deref(), None);
+        assert_eq!(
+            route_session(&routes, "c_1", "sid=0OIL00000000").as_deref(),
+            Some("ABCDEFGHJKLM")
+        );
+    }
+
+    #[test]
+    fn routes_unused_past_their_lifetime_are_swept() {
+        // swept as of a moment past the lifetime, so no Instant has to predate the machine's boot
+        let routes = DashMap::new();
+        let then = Instant::now();
+        let now = then + CID_ROUTE_TTL + Duration::from_secs(1);
+        routes.insert("fresh".to_string(), ("ABCDEFGHJKLM".to_string(), now));
+        routes.insert("old".to_string(), ("ABCDEFGHJKLM".to_string(), then));
+        sweep_routes(&routes, now);
+        assert!(routes.contains_key("fresh") && !routes.contains_key("old"));
+    }
+
+    #[test]
+    fn the_rate_limited_address_is_the_one_the_proxy_appended() {
+        let peer: SocketAddr = "10.0.0.9:1234".parse().unwrap();
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-for", "6.6.6.6, 203.0.113.7".parse().unwrap());
+        assert_eq!(client_ip(&h, &peer), "203.0.113.7");
+        let mut one = HeaderMap::new();
+        one.insert("x-forwarded-for", "203.0.113.8".parse().unwrap());
+        assert_eq!(client_ip(&one, &peer), "203.0.113.8");
+        assert_eq!(client_ip(&HeaderMap::new(), &peer), "10.0.0.9");
+    }
+
+    #[test]
+    fn a_refusal_says_how_long_to_wait() {
+        let l = RateLimiter::new(1, Duration::from_secs(60));
+        assert!(l.check("k"));
+        assert!(!l.check("k"));
+        let wait = l.retry_after("k");
+        assert!((59..=60).contains(&wait), "{wait}");
+        assert_eq!(l.retry_after("never-seen"), 1);
+    }
+
+    #[test]
+    fn the_page_is_told_it_is_relayed() {
+        let body = tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let r = net_config().await;
+            axum::body::to_bytes(r.into_body(), 1024).await.unwrap()
+        });
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["relayed"], true);
+        assert_eq!(v["trickleIce"], false);
     }
 
     #[test]
